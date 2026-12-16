@@ -1,0 +1,17 @@
+# Python runtime & virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Node dependencies (ui/dist/app.html IS tracked for zero-Node installation)
+ui/node_modules/
+
+# Packaging & local artifacts (keep ui/dist/app.html tracked!)
+/dist/
+*.tar.gz
+*.zip
+.DS_Store
+*.tmp

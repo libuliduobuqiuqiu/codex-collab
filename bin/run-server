@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# Ensure common node/nvm/homebrew paths are on PATH so Codex CLI is always discoverable
+for d in "${HOME}/.nvm/versions/node/"*/bin "/opt/homebrew/bin" "/usr/local/bin" "${HOME}/.local/bin" "${HOME}/.npm-global/bin"; do
+  if [ -d "$d" ]; then
+    export PATH="$d:$PATH"
+  fi
+done
+
+VENV_PY="${PLUGIN_ROOT}/.venv/bin/python"
+
+# Self-bootstrap .venv on first launch if deployed onto a fresh machine without running install.sh
+if [ ! -x "${VENV_PY}" ]; then
+  echo "[codex-collab] Bootstrapping Python environment in ${PLUGIN_ROOT}/.venv ..." >&2
+  python3 -m venv "${PLUGIN_ROOT}/.venv" >&2
+  "${PLUGIN_ROOT}/.venv/bin/pip" install --quiet --upgrade pip >&2 || true
+  "${PLUGIN_ROOT}/.venv/bin/pip" install --quiet -r "${PLUGIN_ROOT}/requirements.txt" >&2
+fi
+
+exec "${VENV_PY}" "${PLUGIN_ROOT}/server/server.py" "$@"

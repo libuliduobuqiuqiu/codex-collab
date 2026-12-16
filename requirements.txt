@@ -1,0 +1,2 @@
+# Core MCP Server SDK (requires v2.x MCPServer API)
+mcp>=2.0.0
