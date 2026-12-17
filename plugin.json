@@ -1,7 +1,7 @@
 {
   "name": "codex-collab",
   "displayName": "Codex 协作台",
-  "version": "0.3.2",
+  "version": "0.4.1",
   "description": "在 Antigravity 中集成 WSL 本地 Codex CLI：提供侧边栏交互控制台、后台异步执行与实时思考/执行流监控、实时 GPT/Codex 额度监控（5h/7d 窗口与重置倒计时）、可自由定制的多模型阶段路由与文档交接协作。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

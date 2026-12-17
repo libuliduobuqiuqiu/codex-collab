@@ -1,5 +1,12 @@
 {
   "codex-collab-routing": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/pre_invocation.py",
+        "timeout": 5
+      }
+    ],
     "PreInvocation": [
       {
         "type": "command",

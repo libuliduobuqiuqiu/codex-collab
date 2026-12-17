@@ -22,6 +22,8 @@ interface Config {
     sandbox: string;
     use_worktree: boolean;
     timeout_sec: number;
+    idle_timeout_sec: number;
+    on_timeout: 'warn' | 'terminate';
     max_retries: number;
     fallback_to_agy: boolean;
     codex_bin: string;
@@ -82,6 +84,7 @@ interface JobEvent {
   title: string;
   detail?: string;
   extra?: {
+    timeout_warning?: boolean;
     exit_code?: number | null;
     ok?: boolean;
     command?: string;
@@ -101,7 +104,12 @@ interface JobMeta {
   current_activity_label?: string;
   current_detail: string;
   elapsed_sec: number;
+  conversation_id: string;
+  idle_sec: number;
+  timeout_warning?: { reason: string; message: string } | null;
   last_seq: number;
+  summary_only?: boolean;
+  summary?: string;
   counts?: Record<string, number>;
 }
 
@@ -111,6 +119,8 @@ interface ActiveJob {
 }
 
 interface RunItem {
+  cwd?: string;
+  conversation_id?: string;
   job_id?: string;
   timestamp: number;
   stage: string;
@@ -123,7 +133,27 @@ interface RunItem {
   summary?: string;
 }
 
+type Scope = 'session' | 'project' | 'all';
+interface Session {
+  conversation_id: string;
+  project_name: string;
+  cwd: string;
+  task_title: string;
+}
+
+interface ArchiveJob {
+  job_id: string;
+  stage: string;
+  status: string;
+  duration_sec: number;
+  summary: string;
+}
+
 interface FullState {
+  conversation_id: string;
+  workspace_cwd: string;
+  sessions: Record<string, Session>;
+  scope: Scope;
   config: Config;
   presets: Array<{ id: string; name: string; short: string; description: string }>;
   stages_meta: Array<{ id: string; label: string; desc: string }>;
@@ -139,6 +169,9 @@ interface FullState {
     >;
   };
   runs: RunItem[];
+  archive_jobs: ArchiveJob[];
+  archive_total?: number;
+  latest_running_job_id: string;
   active_job?: ActiveJob | null;
   models_info: {
     defaults: { model: string; reasoning_effort: string };
@@ -163,12 +196,14 @@ const ICONS = {
   logo: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>`,
 };
 
-const app = new App({ name: 'codex-collab', version: '0.3.2' }, {});
+const app = new App({ name: 'codex-collab', version: '0.4.1' }, {});
 
 let state: FullState | null = null;
 let activeTab: ActiveTab = 'monitor';
 let feedFilter: FeedFilter = 'all';
 let viewingJobId = '';
+let lastKnownRunningJobId = '';
+let explicitToolConvId = '';
 let selectedEventSeq: number | null = null;
 let lastVisibleEvents: JobEvent[] = [];
 let highestRenderedSeq = 0;
@@ -178,6 +213,70 @@ let saving = false;
 let toastTimer: number | null = null;
 let pollTimer: number | null = null;
 let pollingFeed = false;
+let boundConversationId: string | undefined;
+let boundCwd = '';
+let scope: Scope = 'session';
+let generation = 0;
+
+function defaultScope(): Scope {
+  const caps = app.getHostCapabilities();
+  return caps?.message || caps?.updateModelContext ? 'session' : 'all';
+}
+
+function scopeArgs() {
+  return { scope, conversation_id: boundConversationId, workspace_cwd: boundCwd };
+}
+
+function scopePills() {
+  return `<div class="seg scope-pills">${Object.entries({session:'本会话', project:'本项目', all:'全部'})
+    .map(([key, label]) => `<button data-scope="${key}" aria-pressed="${key === scope}" class="${key === scope ? 'on-agy' : ''}">${label}</button>`).join('')}</div>`;
+}
+
+function scopeStrip() {
+  const sessions = Object.values(state?.sessions || {});
+  const options = sessions.map((item) => {
+    const label = [item.project_name, item.task_title, item.conversation_id.slice(0, 8)].filter(Boolean).join(' · ');
+    return `<option value="${esc(item.conversation_id)}" ${scope === 'session' && item.conversation_id === boundConversationId ? 'selected' : ''}>${esc(label)}</option>`;
+  });
+  if (scope !== 'session') {
+    const project = boundCwd.split('/').pop() || '当前项目';
+    options.unshift(`<option selected disabled value="">${scope === 'all' ? '全部项目' : esc(project)} · 选择会话</option>`);
+  } else if (!sessions.some(s => s.conversation_id === boundConversationId)) {
+    options.unshift(`<option selected value="">${esc(boundCwd.split('/').pop() || boundConversationId || '选择会话')}</option>`);
+  }
+  return `<div class="scope-strip">${scopePills()}<select id="session-picker" aria-label="切换会话" title="${esc(boundCwd)}">${options.join('')}</select></div>`;
+}
+
+function applyFullState(sc: FullState) {
+  ++generation;
+  closeDetailDrawer();
+  viewingJobId = '';
+  feedFilter = 'all';
+  lastKnownRunningJobId = sc.latest_running_job_id || '';
+  state = sc;
+  render();
+}
+
+async function switchScope(next: Scope, session?: Session) {
+  const token = ++generation;
+  closeDetailDrawer();
+  const args = {scope: next, conversation_id: session?.conversation_id ?? boundConversationId,
+    workspace_cwd: session?.cwd ?? boundCwd};
+  try {
+    const res = await app.callServerTool({ name: 'app_get_state', arguments: args });
+    const sc = res.structuredContent as unknown as FullState;
+    if (token !== generation) return;
+    if (!sc?.config) throw new Error('无法读取会话');
+    scope = next;
+    boundConversationId = args.conversation_id ?? sc.conversation_id ?? '';
+    boundCwd = args.workspace_cwd || sc.workspace_cwd || '';
+    applyFullState(sc);
+  } catch (err) {
+    if (token !== generation) return;
+    if (state) { render(); showToast(String(err)); }
+    else document.getElementById('main-layer')!.textContent = `连接失败 · ${String(err)}`;
+  }
+}
 
 function showToast(msg: string) {
   const el = document.getElementById('toast');
@@ -236,7 +335,7 @@ function normalizeEvents(events: JobEvent[], cwd: string): JobEvent[] {
   const out: JobEvent[] = [];
   const seenFileSeq = new Set<string>();
   for (const ev of events) {
-    if (ev.kind === 'status') continue;
+    if (ev.kind === 'status' && !ev.extra?.timeout_warning) continue;
     if (ev.kind === 'action' && ev.phase === 'started' && (ev.title || '').startsWith('运行命令:')) {
       continue; // legacy duplicate start row
     }
@@ -558,15 +657,15 @@ async function syncModelContextIfSupported(cfg: Config, silent = true) {
 async function savePatch(patch: Record<string, unknown>, applyPresetStages = false) {
   if (saving) return;
   saving = true;
+  const token = generation;
   try {
     const res = await app.callServerTool({
       name: 'app_save_config',
-      arguments: { patch, apply_preset_stages: applyPresetStages },
+      arguments: { ...scopeArgs(), patch, apply_preset_stages: applyPresetStages },
     });
     const sc = (res as any)?.structuredContent;
-    if (sc && sc.config) {
-      state = sc as FullState;
-      render();
+    if (token === generation && sc?.config) {
+      applyFullState(sc);
       showToast('已保存');
       await syncModelContextIfSupported(state.config, true);
     }
@@ -597,12 +696,12 @@ async function refreshQuota() {
 }
 
 async function resetBoard() {
+  const token = generation;
   try {
-    const res = await app.callServerTool({ name: 'app_reset_board', arguments: {} });
+    const res = await app.callServerTool({ name: 'app_reset_board', arguments: scopeArgs() });
     const sc = (res as any)?.structuredContent;
-    if (sc && sc.config) {
-      state = sc as FullState;
-      render();
+    if (token === generation && sc?.config) {
+      applyFullState(sc);
       showToast('流程已重置');
     }
   } catch (err) {
@@ -611,22 +710,51 @@ async function resetBoard() {
 }
 
 async function cancelActiveJob() {
+  const token = generation;
   const jid = state?.active_job?.meta?.job_id || '';
   if (!jid) return;
   try {
-    const res = await app.callServerTool({ name: 'app_cancel_job', arguments: { job_id: jid } });
+    const res = await app.callServerTool({ name: 'app_cancel_job', arguments: { ...scopeArgs(), job_id: jid } });
     const sc = (res as any)?.structuredContent;
-    if (sc && sc.config) {
-      state = sc as FullState;
-      render();
-      showToast('已中止任务');
+    if (token === generation && sc?.config) {
+      applyFullState(sc);
+      showToast(sc.cancel?.error || '已中止任务');
     }
   } catch (err) {
     showToast(`中止失败: ${String(err)}`);
   }
 }
 
+async function snoozeTimeout() {
+  const job = state?.active_job;
+  if (!job) return;
+  try {
+    const res = await app.callServerTool({ name: 'app_snooze_timeout',
+      arguments: { ...scopeArgs(), job_id: job.meta.job_id, extra_sec: 600 } });
+    const sc = res.structuredContent as any;
+    if (!sc?.ok) throw new Error(sc?.error || '无法延长等待');
+    if (state?.active_job?.meta.job_id === job.meta.job_id && state.active_job.meta.status === 'running') {
+      state.active_job.meta = sc.meta;
+      render();
+      showToast('已延长等待 10 分钟');
+    }
+  } catch (err) { showToast(String(err)); }
+}
+
+function updateArchive(view: FullState, feed: Partial<FullState>) {
+  if (feed.sessions) view.sessions = feed.sessions;
+  if (feed.board) view.board = feed.board;
+  if (feed.runs) view.runs = feed.runs;
+  if (feed.archive_jobs) {
+    view.archive_jobs = feed.archive_jobs;
+    view.archive_total = feed.archive_total;
+  }
+  lastKnownRunningJobId = feed.latest_running_job_id || '';
+  view.latest_running_job_id = lastKnownRunningJobId;
+}
+
 async function openHistoricalJob(jobId: string) {
+  const token = ++generation;
   viewingJobId = jobId;
   closeDetailDrawer();
   activeTab = 'monitor';
@@ -634,14 +762,18 @@ async function openHistoricalJob(jobId: string) {
   try {
     const res = await app.callServerTool({
       name: 'app_get_job_feed',
-      arguments: { job_id: jobId, since_seq: 0, limit: 150 },
+      arguments: { ...scopeArgs(), job_id: jobId, since_seq: 0, limit: 150 },
     });
     const sc = (res as any)?.structuredContent;
+    if (token !== generation) return;
     if (state && sc?.progress?.found && sc.progress.meta) {
+      updateArchive(state, sc);
       state.active_job = { meta: sc.progress.meta, events: sc.progress.events || [] };
-    }
-  } catch {
-    // ignore
+    } else throw new Error('该任务日志已不可用');
+  } catch (err) {
+    if (token !== generation) return;
+    viewingJobId = '';
+    showToast(String(err));
   }
   render();
 }
@@ -649,23 +781,44 @@ async function openHistoricalJob(jobId: string) {
 async function silentPollFeed() {
   if (pollingFeed || !state) return;
   pollingFeed = true;
+  const token = generation;
   try {
     const cur = state.active_job;
-    const targetId = viewingJobId || (cur?.meta?.status === 'running' ? cur.meta.job_id : '');
-    const sameTracked = Boolean(targetId && cur?.meta?.job_id === targetId);
-    const since = sameTracked && cur?.events?.length ? cur.events[cur.events.length - 1].seq : 0;
-
+    const targetId = viewingJobId;
+    let since = cur?.meta?.last_seq || 0;
     const res = await app.callServerTool({
       name: 'app_get_job_feed',
-      arguments: { job_id: targetId, since_seq: since, limit: 150 },
+      arguments: { ...scopeArgs(), job_id: targetId, cursor_job_id: cur?.meta?.job_id || "", since_seq: since, limit: 150 },
     });
-    const sc = (res as any)?.structuredContent;
-    if (!sc || !state) return;
+    let sc = res.structuredContent as any;
+    if (!sc || !state || token !== generation) return;
 
-    const prevSig = `${state.board?.active_stage}|${state.active_job?.meta?.job_id}|${state.active_job?.meta?.status}|${state.active_job?.meta?.current_activity}|${state.active_job?.meta?.current_detail}|${state.active_job?.meta?.last_seq}|${Math.floor(state.active_job?.meta?.elapsed_sec || 0)}`;
+    const running = sc.latest_running_job_id;
+    const newJob = !!running && running !== lastKnownRunningJobId;
+    if (newJob) {
+      if (since || sc.progress?.meta?.job_id !== running) {
+        const live = await app.callServerTool({
+          name: 'app_get_job_feed',
+          arguments: { ...scopeArgs(), job_id: running, since_seq: 0, limit: 150 },
+        });
+        sc = live.structuredContent;
+        if (!sc || !state || token !== generation || !sc.progress?.found) return;
+      }
+      since = 0;
+      viewingJobId = '';
+      feedFilter = 'all';
+      closeDetailDrawer();
+    }
 
-    if (sc.board) state.board = sc.board;
-    if (Array.isArray(sc.runs)) state.runs = sc.runs;
+    const signature = (view: FullState) => {
+      const meta = view.active_job?.meta;
+      return JSON.stringify([view.sessions, view.runs, view.board, view.latest_running_job_id, view.archive_total,
+        view.archive_jobs?.map(j => [j.job_id, j.status]), meta?.job_id, meta?.status,
+        meta?.last_seq, meta?.summary_only, meta?.current_detail, meta?.current_activity, meta?.timeout_warning,
+        activeTab === 'monitor' && Math.floor(meta?.elapsed_sec || 0)]);
+    };
+    const prevSig = signature(state);
+    updateArchive(state, sc);
     const prog = sc.progress;
     if (prog && prog.found && prog.meta) {
       const sameJob = state.active_job?.meta?.job_id === prog.meta.job_id;
@@ -674,17 +827,15 @@ async function silentPollFeed() {
           ? [...(state.active_job?.events || []), ...(prog.events || [])].slice(-250)
           : prog.events || [];
       state.active_job = { meta: prog.meta, events: merged };
-    }
+    } else state.active_job = null;
 
-    const nextSig = `${state.board?.active_stage}|${state.active_job?.meta?.job_id}|${state.active_job?.meta?.status}|${state.active_job?.meta?.current_activity}|${state.active_job?.meta?.current_detail}|${state.active_job?.meta?.last_seq}|${Math.floor(state.active_job?.meta?.elapsed_sec || 0)}`;
-
-    if (prevSig !== nextSig && activeTab === 'monitor' && selectedEventSeq === null) {
+    if ((newJob || prevSig !== signature(state)) && activeTab !== 'config' && selectedEventSeq === null) {
       const vp = document.getElementById('viewport');
       const nearBottom = vp ? vp.scrollHeight - vp.scrollTop - vp.clientHeight < 64 : true;
       const top = vp ? vp.scrollTop : 0;
       render();
       const vp2 = document.getElementById('viewport');
-      if (vp2) vp2.scrollTop = nearBottom ? vp2.scrollHeight : top;
+      if (vp2) vp2.scrollTop = newJob || nearBottom ? vp2.scrollHeight : top;
     }
   } catch {
     // quiet
@@ -704,9 +855,9 @@ function schedulePoll() {
   const stageRunningCodex = Object.values(state.board?.stages || {}).some(
     (st) => st.status === 'running' && st.executor === 'codex',
   );
-  if (isRunning) {
+  if (isRunning || lastKnownRunningJobId) {
     pollTimer = window.setTimeout(() => void silentPollFeed(), 2000);
-  } else if (stageRunningCodex || activeTab === 'monitor') {
+  } else if (stageRunningCodex || activeTab !== 'config') {
     pollTimer = window.setTimeout(() => void silentPollFeed(), stageRunningCodex ? 3000 : 8000);
   }
 }
@@ -755,7 +906,7 @@ function renderPipelineBar(): string {
   return `
     <div class="pipeline-bar">
       <div class="pipeline-steps">${items}</div>
-      <button id="btn-reset-board" class="btn ghost" style="font-size:11px">重置</button>
+      ${scope === 'session' ? '<button id="btn-reset-board" class="btn ghost" style="font-size:11px">重置</button>' : ''}
     </div>
   `;
 }
@@ -898,6 +1049,27 @@ function bindDrawerEvents(visibleEvents: JobEvent[], ev: JobEvent) {
   });
 }
 
+function renderArchiveStrip(view: FullState): string {
+  const jobs = view.archive_jobs;
+  if (!jobs?.length) return '';
+  const label = { session: '本会话', project: '本项目', all: '全部' }[scope];
+  const total = view.archive_total ?? jobs.length;
+  const selected = viewingJobId || view.active_job?.meta.job_id || jobs[0].job_id;
+  const labels: Record<string, string> = {
+    running: '运行中', completed: '成功', cancelled: '已中止', timed_out: '超时', failed: '失败',
+  };
+  const options = jobs.map((run, index) => {
+    const stage = view.stages_meta.find(s => s.id === run.stage)?.label || run.stage || 'Codex';
+    const duration = run.status === 'running' ? '' : `${run.duration_sec}s · `;
+    const title = `#${total - index} · ${stage} · ${duration}${labels[run.status] || run.status}`;
+    return `<option value="${esc(run.job_id)}" ${selected === run.job_id ? 'selected' : ''}>${esc(title)}</option>`;
+  });
+  return `<div class="archive-strip">
+    <span>${label}执行 · 共 ${total} 次</span>
+    <select id="job-archive-picker" aria-label="切换执行记录">${options.join('')}</select>
+  </div>`;
+}
+
 function renderMonitorTab(): { html: string; visibleEvents: JobEvent[]; selectedEv: JobEvent | null } {
   if (!state) return { html: '', visibleEvents: [], selectedEv: null };
   const job = state.active_job;
@@ -907,8 +1079,9 @@ function renderMonitorTab(): { html: string; visibleEvents: JobEvent[]; selected
     return {
       html: `
         ${renderPipelineBar()}
+        ${renderArchiveStrip(state)}
         <div class="empty-state">
-          <strong>等待 Codex 开始工作</strong>
+          <strong>${scope === 'session' ? '本会话暂未运行 Codex 任务' : scope === 'project' ? '本项目暂未运行 Codex 任务' : '等待 Codex 开始工作'}</strong>
           <span>当 AGY 调度 Codex 编码或审查时，这里会以时间轴实时呈现它的思考、改写与执行过程。</span>
         </div>
       `,
@@ -933,6 +1106,8 @@ function renderMonitorTab(): { html: string; visibleEvents: JobEvent[]; selected
     ? `<span class="live-ring"></span><span class="status-label shimmer-text">${esc(meta.current_activity_label || '正在处理中…')}</span>`
     : meta.status === 'completed'
     ? `<span class="dot" style="background:var(--ok)"></span><span class="status-label">已完成</span>`
+    : meta.status === 'timed_out'
+    ? `<span class="dot" style="background:var(--warn)"></span><span class="status-label">执行超时</span>`
     : meta.status === 'cancelled'
     ? `<span class="dot" style="background:var(--warn)"></span><span class="status-label">已中止</span>`
     : `<span class="dot" style="background:var(--err)"></span><span class="status-label">执行失败</span>`;
@@ -980,23 +1155,33 @@ function renderMonitorTab(): { html: string; visibleEvents: JobEvent[]; selected
           `;
         })
         .join('')
+    : meta.summary_only
+    ? `<div class="empty-state"><strong>详细日志已清理</strong><span>${esc(meta.summary || '暂无摘要')}</span></div>`
     : `<div class="empty-state"><span>${isRunning ? '正在等待下一条进展…' : '该分类下暂无记录'}</span></div>`;
 
   const html = `
     ${renderPipelineBar()}
+    ${renderArchiveStrip(state)}
     <div class="status-strip">
+      ${scope !== 'session' ? `<div class="muted">${esc(meta.cwd)} · ${esc(meta.conversation_id || '旧任务')}</div>` : ''}
       <div class="status-main">
         <div class="status-left">${statusLeft}</div>
         <div class="status-right">
           <span>${esc(meta.model)}</span>
           <span>·</span>
           <span>${esc(meta.elapsed_sec)}s</span>
-          ${isRunning ? `<button id="btn-cancel-job" class="btn danger" style="padding:2px 8px;font-size:11px">停止</button>` : ''}
-          ${viewingJobId ? `<button id="btn-follow-latest" class="btn ghost" style="font-size:11px">回最新</button>` : ''}
+          ${isRunning && meta.idle_sec >= 30 ? `<span>静默 ${Math.floor(meta.idle_sec)}s</span>` : ''}
+          ${isRunning && !meta.timeout_warning ? `<button id="btn-cancel-job" class="btn danger" style="padding:2px 8px;font-size:11px">停止</button>` : ''}
+          ${viewingJobId ? `<button id="btn-follow-latest" class="btn ghost" style="font-size:11px">${lastKnownRunningJobId ? '● 切回运行中' : '回最新'}</button>` : ''}
         </div>
       </div>
       ${isRunning && meta.current_detail ? `<div class="status-ticker">${esc(stripShellWrapper(meta.current_detail, meta.cwd || ''))}</div>` : ''}
     </div>
+    ${isRunning && meta.timeout_warning ? `<div class="timeout-alert" role="alert">
+      <strong>${esc(meta.timeout_warning.message)} · 任务仍在运行</strong>
+      <button class="btn" id="btn-snooze">继续等待 (+10m)</button>
+      <button class="btn danger" id="btn-cancel-job">停止任务</button>
+    </div>` : ''}
     <div class="cat-bar">
       ${catBtn('all', '全部', counts.all)}
       ${catBtn('thought', '思考', counts.thought)}
@@ -1019,6 +1204,12 @@ function renderConfigTab(): string {
   const availableEfforts = selectedModelMeta?.efforts || ['low', 'medium', 'high', 'xhigh'];
   const hasCtx = Boolean(app.getHostCapabilities()?.updateModelContext);
 
+  const minutes = (id: string, label: string, seconds: number, presets: number[], max: number) => `
+    <div class="field timeout-field">
+      <label for="inp-${id}-min">${label}（分钟）</label>
+      <input id="inp-${id}-min" type="number" min="0" max="${max}" value="${Math.round(seconds / 60)}"/>
+      <div class="seg">${presets.map(n => `<button data-minutes="${id}" data-value="${n}" class="${seconds === n*60 ? 'on-agy' : ''}">${n ? n+'m' : '不限'}</button>`).join('')}</div>
+    </div>`;
   const presetsHtml = presets
     .map(
       (p) => `
@@ -1083,6 +1274,19 @@ function renderConfigTab(): string {
         <span class="muted">即时保存</span>
       </div>
       <div class="kv-list">${routesHtml}</div>
+    </div>
+
+    <div class="flat-section">
+      <div class="sec-hd"><div class="sec-title">超时与防误杀策略</div></div>
+      ${minutes('idle', '无活动超时', config.codex.idle_timeout_sec ?? 600, [5,10,15,30,0], 120)}
+      ${minutes('total', '单任务总上限', config.codex.timeout_sec ?? 1800, [30,60,120,0], 240)}
+      <div class="field"><label for="sel-on-timeout">超时动作</label>
+        <select id="sel-on-timeout">
+          <option value="warn">仅告警提示（防误杀推荐）</option>
+          <option value="terminate" ${config.codex.on_timeout === 'terminate' ? 'selected' : ''}>超时自动中止</option>
+        </select>
+      </div>
+      <div class="muted">每行输出都会重置无活动计时，总时长持续累计。设为 0 表示不限。更改从下个任务生效。</div>
     </div>
 
     <div class="flat-section">
@@ -1167,6 +1371,7 @@ function renderQuotaTab(): string {
                 ${totalTok ? `<span>${fmtTokens(totalTok)} tok</span>` : ''}
                 <span style="margin-left:auto">${fmtTime(r.timestamp)}</span>
               </div>
+              ${scope !== 'session' ? `<div class="run-sum">${esc(r.cwd)} · ${esc(r.conversation_id || '旧任务')}</div>` : ''}
               ${r.summary ? `<div class="run-sum">${esc(r.summary)}</div>` : ''}
             </button>
           `;
@@ -1200,7 +1405,7 @@ function renderQuotaTab(): string {
     <div class="flat-section">
       <div class="sec-hd">
         <div class="sec-title">历史记录 · ${runs.length}</div>
-        <span class="muted">点击回看完整时间轴</span>
+        ${scopePills()}
       </div>
       <div>${runsHtml}</div>
     </div>
@@ -1242,6 +1447,7 @@ function render() {
           <span>${p5 !== undefined ? `5h ${p5}% · 7d ${p7 ?? '—'}%` : '未连接'}</span>
         </button>
       </div>
+      ${scopeStrip()}
       <div class="nav-tabs">
         <button class="nav-tab ${activeTab === 'monitor' ? 'active' : ''}" data-tab="monitor">
           ${isRunning ? '<span class="live-ring"></span>' : ''}
@@ -1263,6 +1469,19 @@ function render() {
 }
 
 function bindMainEvents() {
+  document.querySelectorAll<HTMLButtonElement>('[data-scope]').forEach(btn => {
+    btn.onclick = () => void switchScope(btn.dataset.scope as Scope);
+  });
+  document.getElementById('session-picker')?.addEventListener('change', e => {
+    const item = state?.sessions?.[(e.target as HTMLSelectElement).value];
+    if (item) void switchScope('session', item);
+  });
+  document.getElementById('btn-snooze')?.addEventListener('click', snoozeTimeout);
+  document.querySelectorAll<HTMLButtonElement>('[data-minutes]').forEach(btn => {
+    btn.onclick = () => void savePatch({codex: {
+      [btn.dataset.minutes === 'idle' ? 'idle_timeout_sec' : 'timeout_sec']: Number(btn.dataset.value) * 60,
+    }});
+  });
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => {
       closeDetailDrawer();
@@ -1279,10 +1498,12 @@ function bindMainEvents() {
 
   document.getElementById('btn-reset-board')?.addEventListener('click', () => void resetBoard());
   document.getElementById('btn-cancel-job')?.addEventListener('click', () => void cancelActiveJob());
+  document.getElementById('job-archive-picker')?.addEventListener('change', e => {
+    const id = (e.target as HTMLSelectElement).value;
+    void openHistoricalJob(id === state?.archive_jobs[0]?.job_id ? '' : id);
+  });
   document.getElementById('btn-follow-latest')?.addEventListener('click', () => {
-    viewingJobId = '';
-    closeDetailDrawer();
-    void silentPollFeed();
+    void openHistoricalJob('');
   });
 
   document.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach((btn) => {
@@ -1349,6 +1570,9 @@ function bindMainEvents() {
     const el = document.getElementById(id) as HTMLSelectElement | HTMLInputElement | null;
     el?.addEventListener('change', () => void savePatch(fn(el.value)));
   };
+  bindSel('inp-idle-min', v => ({ codex: { idle_timeout_sec: Math.round(Number(v) * 60) } }));
+  bindSel('inp-total-min', v => ({ codex: { timeout_sec: Math.round(Number(v) * 60) } }));
+  bindSel('sel-on-timeout', v => ({ codex: { on_timeout: v } }));
   bindSel('sel-model', (v) => ({ codex: { model: v } }));
   bindSel('sel-effort', (v) => ({ codex: { reasoning_effort: v } }));
   bindSel('sel-sandbox', (v) => ({ codex: { sandbox: v } }));
@@ -1374,39 +1598,38 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-app.ontoolinput = () => {
+app.ontoolinput = (input) => {
+  const args = input.arguments;
+  explicitToolConvId = typeof args?.conversation_id === 'string' ? args.conversation_id : '';
+  if (!explicitToolConvId) return;
+  ++generation;
   if (!state) {
-    const mainLayer = document.getElementById('main-layer');
-    if (mainLayer) mainLayer.innerHTML = `<div class="empty-state"><strong>正在加载 Codex 协作台…</strong></div>`;
+    boundConversationId = explicitToolConvId;
+    boundCwd = typeof args?.workspace_cwd === 'string' ? args.workspace_cwd : '';
   }
 };
 
 app.ontoolresult = (result) => {
-  const sc = (result as any)?.structuredContent;
-  if (sc && sc.config) {
-    state = sc as FullState;
-    render();
+  const sc = result.structuredContent as unknown as FullState;
+  if (!sc?.config) return;
+  if (explicitToolConvId && sc.conversation_id !== explicitToolConvId) return;
+  if (state && !explicitToolConvId) return;
+  const next = explicitToolConvId ? sc.scope || 'session' : defaultScope();
+  explicitToolConvId = '';
+  boundConversationId = sc.conversation_id || '';
+  boundCwd = sc.workspace_cwd || '';
+  if (next !== (sc.scope || 'session')) {
+    void switchScope(next);
+    return;
   }
+  scope = next;
+  applyFullState(sc);
 };
 
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 };
-
-async function pullInitialState() {
-  try {
-    const res = await app.callServerTool({ name: 'app_get_state', arguments: {} });
-    const sc = (res as any)?.structuredContent;
-    if (sc && sc.config) {
-      state = sc as FullState;
-      render();
-    }
-  } catch (err) {
-    const mainLayer = document.getElementById('main-layer');
-    if (mainLayer) mainLayer.innerHTML = `<div class="empty-state"><strong>连接失败</strong><span>${esc(String(err))}</span></div>`;
-  }
-}
 
 async function boot() {
   try {
@@ -1415,7 +1638,7 @@ async function boot() {
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
     window.setTimeout(() => {
-      if (!state) void pullInitialState();
+      if (!state) void switchScope(explicitToolConvId ? 'session' : defaultScope());
     }, 450);
   } catch (err) {
     const mainLayer = document.getElementById('main-layer');

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp import types
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 
 # Ensure plugin root is on sys.path when executed as script
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -32,6 +32,8 @@ from server.config_store import (  # noqa: E402
     PRESETS,
     STAGES,
     ConfigStore,
+    default_board,
+    normalize_cwd,
 )
 
 APP_URI = "ui://codex-collab/app.html"
@@ -137,20 +139,71 @@ async def _get_quota_smart(force_live: bool = False, max_age_sec: int = 90) -> d
     return quota
 
 
-async def _build_full_state(force_refresh_quota: bool = False, workspace_cwd: str | None = None) -> dict[str, Any]:
-    cfg = store.load_config(workspace_cwd=workspace_cwd)
-    board = store.load_board(cfg)
-    runs = store.load_runs(limit=15)
+def _binding(conversation_id: str | None, workspace_cwd: str) -> tuple[str, str]:
+    registry = store.load_sessions()
+    sessions = registry["sessions"]
+    cwd = normalize_cwd(workspace_cwd)
+    # Only an initial, unbound app request may consult the most recent hook.
+    if conversation_id is None:
+        candidate = registry.get("last_active_conversation_id", "")
+        conversation_id = candidate if not cwd or sessions.get(candidate, {}).get("cwd") == cwd else ""
+    return conversation_id, cwd or sessions.get(conversation_id, {}).get("cwd", "")
+
+
+def _view_board(meta: dict[str, Any], conversation_id: str, cwd: str, scope: str) -> dict[str, Any]:
+    cfg = store.load_config(meta.get("cwd") or cwd)
+    if meta:
+        conversation_id = meta.get("conversation_id") or ""
+    board = store.load_board(cfg, conversation_id, initial_cwd=meta.get("cwd") or cwd)
+    if scope == "project" and (not cwd or normalize_cwd(board.get("cwd", "")) != normalize_cwd(cwd)):
+        return default_board(cfg)
+    return board
+
+
+def _archive_fields(conversation_id: str, cwd: str, scope: str) -> dict[str, Any]:
+    # Use one snapshot for the picker and live pointer, even across MCP processes.
+    archive = jobs.list_scope_jobs(conversation_id, cwd, scope, limit=sys.maxsize)
+    return {
+        "runs": store.load_runs(limit=30, conversation_id=conversation_id, cwd=cwd, scope=scope),
+        "archive_jobs": archive[:30],
+        "archive_total": len(archive),
+        "latest_running_job_id": next((r["job_id"] for r in archive if r["status"] == "running"), ""),
+    }
+
+
+def _summary_only(run: dict[str, Any]) -> dict[str, Any]:
+    """Keep retained run summaries readable after event log rotation."""
+    return {
+        "meta": {**run, "elapsed_sec": run["duration_sec"], "last_seq": 0, "summary_only": True},
+        "events": [],
+    }
+
+
+async def _build_full_state(force_refresh_quota: bool = False, workspace_cwd: str = "",
+                            conversation_id: str | None = "", scope: str = "session") -> dict[str, Any]:
+    conversation_id, cwd = _binding(conversation_id, workspace_cwd)
+    cfg = store.load_config(cwd)
+    filters = dict(conversation_id=conversation_id, cwd=cwd, scope=scope)
     models_info = read_codex_models()
     quota = await _get_quota_smart(force_live=force_refresh_quota)
     codex_bin = find_codex_bin(cfg["codex"].get("codex_bin", ""))
-    active_job = jobs.get_latest_summary(limit_events=60)
+    archive = _archive_fields(**filters)
+    active_job = None
+    if archive["archive_jobs"]:
+        latest = archive["archive_jobs"][0]
+        active_job = jobs.get_latest_summary(limit_events=60, job_id=latest["job_id"]) or _summary_only(latest)
+    meta = (active_job or {}).get("meta") or {}
+    board = _view_board(meta, conversation_id, cwd, scope)
     return {
+        "conversation_id": conversation_id,
+        "workspace_cwd": cwd,
+        "scope": scope,
+        "sessions": store.load_sessions()["sessions"],
+        **archive,
         "config": cfg,
         "presets": list(PRESETS.values()),
         "stages_meta": STAGES,
         "board": board,
-        "runs": runs,
         "active_job": active_job,
         "models_info": models_info,
         "quota": quota,
@@ -169,6 +222,7 @@ def _on_job_event(job: CodexJob, ev: dict[str, Any]) -> None:
     tag = ev.get("tag", "[Codex]")
     title = (ev.get("title") or "").strip()[:110]
     store.update_stage(
+        conversation_id=job.conversation_id,
         stage=job.stage,
         status="running",
         executor="codex",
@@ -181,9 +235,9 @@ def _on_job_event(job: CodexJob, ev: dict[str, Any]) -> None:
 async def _on_job_complete(job: CodexJob) -> None:
     _board_throttle.pop(job.job_id, None)
     result = job.result or {"ok": False, "error": "任务无返回结果"}
-    await _get_quota_smart(force_live=True)
-
     run_record = {
+        "conversation_id": job.conversation_id,
+        "timed_out_reason": job.timed_out_reason,
         "job_id": job.job_id,
         "timestamp": result.get("timestamp") or int(time.time()),
         "stage": job.stage,
@@ -209,6 +263,7 @@ async def _on_job_complete(job: CodexJob) -> None:
         else f"{job.status} (exit={result.get('exit_code')}, {result.get('error') or (result.get('errors') or [''])[0]})"
     )
     store.update_stage(
+        conversation_id=job.conversation_id,
         stage=job.stage,
         status=final_status,
         executor="codex",
@@ -216,6 +271,7 @@ async def _on_job_complete(job: CodexJob) -> None:
         session_id=result.get("session_id"),
         job_id=job.job_id,
     )
+    await _get_quota_smart(force_live=True)
 
 
 def _format_completed_result(
@@ -260,10 +316,19 @@ def _format_running_progress(progress: dict[str, Any]) -> str:
     next_cur = progress.get("next_cursor", 0)
     jid = progress.get("job_id", "")
     lines = [header_and_events]
-    if not events:
-        lines.append(
-            f"- **[Codex 状态]** {meta.get('current_detail') or meta.get('current_activity_label') or '后台处理中…'}"
-        )
+    lines.append(
+        f"已用 {meta.get('elapsed_sec')}s · 静默 {meta.get('idle_sec')}s · proc_alive={meta.get('proc_alive')} · "
+        f"空闲/总时限 {meta.get('idle_timeout_sec')}s/{meta.get('timeout_sec')}s (0=不限) · "
+        f"{meta.get('on_timeout')} · {meta.get('current_detail') or meta.get('current_activity_label')}"
+    )
+    warning = meta.get("timeout_warning")
+    if warning:
+        lines.append(f"超时告警：{warning.get('message')}。请向用户报告耗时、静默时间、当前活动及进程状态，"
+                     "询问是否继续等待（侧栏可延长 10 分钟）。禁止自动取消 (do NOT auto-cancel)。"
+                     f"仅当用户要求停止时调用 codex_job_cancel(job_id='{jid}')。")
+        return "\n\n".join(lines)
+    if meta.get("proc_alive"):
+        lines.append("进程仍在运行，静默期间请继续轮询 codex_job_progress，勿提前取消。")
     lines.append(
         f"请直接把上述去噪后的 **[Codex 思考]** / **[Codex 改写]** / **[Codex 执行]** 要点简洁输出到 AGY 对话框（不要贴原始命令外壳），"
         f"然后调用 `codex_job_progress(job_id=\"{jid}\", since_seq={next_cur}, wait_sec=45)` 继续跟进。"
@@ -291,10 +356,22 @@ def app_html_resource() -> str:
     ),
     meta=PANE_META,
 )
-async def open_console(refresh_quota: bool = False, workspace_cwd: str = "") -> types.CallToolResult:
+async def open_console(refresh_quota: bool = False, workspace_cwd: str = "",
+    conversation_id: str | None = None, scope: str = "session", ctx: Context | None = None
+) -> types.CallToolResult:
+    if conversation_id is None and ctx is not None:
+        try:
+            meta = ctx.request_context.meta
+        except (AttributeError, ValueError):
+            meta = None
+        for key in ("conversationId", "conversation_id"):
+            value = meta.get(key) if isinstance(meta, dict) else getattr(meta, key, None)
+            if isinstance(value, str) and value.strip():
+                conversation_id = value
+                break
     state = await _build_full_state(
         force_refresh_quota=refresh_quota,
-        workspace_cwd=workspace_cwd or None,
+        conversation_id=conversation_id, workspace_cwd=workspace_cwd, scope=scope,
     )
     summary = _format_routing_summary(state["config"]) + "\n" + _format_quota_summary(state["quota"])
     return types.CallToolResult(
@@ -308,10 +385,12 @@ async def open_console(refresh_quota: bool = False, workspace_cwd: str = "") -> 
     title="获取当前协作策略与看板状态",
     description="读取当前生效的协作模式、各阶段路由表、当前任务看板、活跃 Codex 任务进度与额度摘要。",
 )
-async def get_collab_status(workspace_cwd: str = "", refresh_quota: bool = False) -> types.CallToolResult:
+async def get_collab_status(workspace_cwd: str = "", refresh_quota: bool = False,
+    conversation_id: str = "", scope: str = "session"
+) -> types.CallToolResult:
     state = await _build_full_state(
         force_refresh_quota=refresh_quota,
-        workspace_cwd=workspace_cwd or None,
+        conversation_id=conversation_id, workspace_cwd=workspace_cwd, scope=scope,
     )
     active_job = state.get("active_job")
     job_line = ""
@@ -331,6 +410,7 @@ async def get_collab_status(workspace_cwd: str = "", refresh_quota: bool = False
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=text)],
         structured_content={
+            "conversation_id": state["conversation_id"], "workspace_cwd": state["workspace_cwd"], "scope": scope,
             "config": state["config"],
             "board": state["board"],
             "quota": state["quota"],
@@ -355,6 +435,10 @@ async def set_collab_mode(
     sandbox: str | None = None,
     use_worktree: bool | None = None,
     show_turn_banner: bool | None = None,
+    conversation_id: str = "",
+    timeout_sec: int | None = None,
+    idle_timeout_sec: int | None = None,
+    on_timeout: str | None = None,
 ) -> types.CallToolResult:
     patch: dict[str, Any] = {}
     apply_preset = False
@@ -372,6 +456,9 @@ async def set_collab_mode(
         codex_patch["sandbox"] = sandbox
     if use_worktree is not None:
         codex_patch["use_worktree"] = use_worktree
+    for key, value in (("timeout_sec", timeout_sec), ("idle_timeout_sec", idle_timeout_sec), ("on_timeout", on_timeout)):
+        if value is not None:
+            codex_patch[key] = value
     if codex_patch:
         patch["codex"] = codex_patch
     if show_turn_banner is not None:
@@ -381,7 +468,7 @@ async def set_collab_mode(
     text = "已更新协作配置。\n" + _format_routing_summary(cfg)
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=text)],
-        structured_content={"config": cfg, "board": store.load_board(cfg)},
+        structured_content={"config": cfg, "board": store.load_board(cfg, conversation_id)},
     )
 
 
@@ -403,10 +490,12 @@ async def update_stage_status(
     spec_path: str = "",
     report_path: str = "",
     reset_first: bool = False,
+    conversation_id: str = "",
 ) -> types.CallToolResult:
     if reset_first:
-        store.reset_board(task_title=task_title, cwd=cwd)
+        store.reset_board(task_title=task_title, cwd=cwd, conversation_id=conversation_id)
     board = store.update_stage(
+        conversation_id=conversation_id,
         stage=stage,
         status=status,
         executor=executor or None,
@@ -460,6 +549,9 @@ async def codex_execute(
     wait_sec: int = 45,
     async_mode: bool = False,
     force: bool = False,
+    conversation_id: str = "",
+    idle_timeout_sec: int | None = None,
+    on_timeout: str | None = None,
 ) -> types.CallToolResult:
     cfg = store.load_config(workspace_cwd=cwd)
     stage_cfg = cfg["stages"].get(stage, {})
@@ -491,6 +583,9 @@ async def codex_execute(
             sandbox=sandbox,
             use_worktree=use_worktree,
             timeout_sec=timeout_sec,
+            idle_timeout_sec=idle_timeout_sec,
+            on_timeout=on_timeout,
+            conversation_id=conversation_id,
             resume_session_id=resume_session_id,
             mode="exec",
             on_event=_on_job_event,
@@ -504,6 +599,7 @@ async def codex_execute(
         )
 
     store.update_stage(
+        conversation_id=conversation_id,
         stage=stage,
         status="running",
         executor="codex",
@@ -523,7 +619,7 @@ async def codex_execute(
         wait_for_finish_only=True,
     )
     meta = progress.get("meta") or job.snapshot_meta()
-    board = store.load_board(cfg)
+    board = store.load_board(cfg, meta.get("conversation_id", ""))
 
     if progress["status"] == "running":
         return types.CallToolResult(
@@ -575,6 +671,9 @@ async def codex_review(
     wait_sec: int = 45,
     async_mode: bool = False,
     force: bool = False,
+    conversation_id: str = "",
+    idle_timeout_sec: int | None = None,
+    on_timeout: str | None = None,
 ) -> types.CallToolResult:
     cfg = store.load_config(workspace_cwd=cwd)
     if cfg["mode"] == "solo" and not force:
@@ -596,6 +695,9 @@ async def codex_review(
             sandbox="read-only",
             use_worktree=False,
             timeout_sec=timeout_sec,
+            idle_timeout_sec=idle_timeout_sec,
+            on_timeout=on_timeout,
+            conversation_id=conversation_id,
             mode="review",
             on_event=_on_job_event,
             on_complete=_on_job_complete,
@@ -608,6 +710,7 @@ async def codex_review(
         )
 
     store.update_stage(
+        conversation_id=conversation_id,
         stage="review",
         status="running",
         executor="codex",
@@ -625,7 +728,7 @@ async def codex_review(
         wait_for_finish_only=True,
     )
     meta = progress.get("meta") or job.snapshot_meta()
-    board = store.load_board(cfg)
+    board = store.load_board(cfg, meta.get("conversation_id", ""))
 
     if progress["status"] == "running":
         return types.CallToolResult(
@@ -675,11 +778,13 @@ async def codex_job_progress(
     since_seq: int = 0,
     wait_sec: int = 35,
     limit: int = 40,
+    conversation_id: str = "", workspace_cwd: str = "", scope: str = "session",
 ) -> types.CallToolResult:
     clamped_wait = max(0, min(120, int(wait_sec)))
     clamped_limit = max(1, min(120, int(limit)))
     progress = await jobs.wait_for_progress(
         job_id,
+        conversation_id=conversation_id, cwd=workspace_cwd, scope=scope,
         since_seq=max(0, int(since_seq)),
         wait_sec=clamped_wait,
         limit=clamped_limit,
@@ -694,7 +799,7 @@ async def codex_job_progress(
 
     meta = progress.get("meta") or {}
     cfg = store.load_config(workspace_cwd=meta.get("cwd") or None)
-    board = store.load_board(cfg)
+    board = store.load_board(cfg, meta.get("conversation_id", ""))
 
     if progress["status"] == "running":
         return types.CallToolResult(
@@ -726,8 +831,10 @@ async def codex_job_progress(
     title="中止运行中的 Codex 后台任务",
     description="安全终止正在运行的 Codex 后台任务进程组并更新看板状态。若省略 job_id 则中止当前活跃任务。",
 )
-async def codex_job_cancel(job_id: str = "") -> types.CallToolResult:
-    res = await jobs.cancel_job(job_id)
+async def codex_job_cancel(job_id: str = "",
+    conversation_id: str = "", workspace_cwd: str = "", scope: str = "session"
+) -> types.CallToolResult:
+    res = await jobs.cancel_job(job_id, conversation_id=conversation_id, cwd=workspace_cwd, scope=scope)
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=res.get("message") or res.get("error") or "done")],
         structured_content=res,
@@ -744,8 +851,10 @@ async def codex_job_cancel(job_id: str = "") -> types.CallToolResult:
     description="App-only tool returning config, presets, models, board, runs, active_job, and cached quota.",
     meta=APP_ONLY_META,
 )
-async def app_get_state(refresh_quota: bool = False) -> types.CallToolResult:
-    state = await _build_full_state(force_refresh_quota=refresh_quota)
+async def app_get_state(refresh_quota: bool = False,
+    conversation_id: str | None = None, workspace_cwd: str = "", scope: str = "session"
+) -> types.CallToolResult:
+    state = await _build_full_state(refresh_quota, conversation_id=conversation_id, workspace_cwd=workspace_cwd, scope=scope)
     return types.CallToolResult(
         content=[types.TextContent(type="text", text="ok")],
         structured_content=state,
@@ -758,22 +867,33 @@ async def app_get_state(refresh_quota: bool = False) -> types.CallToolResult:
     description="App-only lightweight endpoint polling live Codex thought/action events and board status.",
     meta=APP_ONLY_META,
 )
-async def app_get_job_feed(job_id: str = "", since_seq: int = 0, limit: int = 80) -> types.CallToolResult:
+async def app_get_job_feed(job_id: str = "", since_seq: int = 0, limit: int = 80, cursor_job_id: str = "",
+    conversation_id: str = "", workspace_cwd: str = "", scope: str = "session"
+) -> types.CallToolResult:
+    archive = _archive_fields(conversation_id, workspace_cwd, scope)
+    if not job_id and archive["archive_jobs"]:
+        job_id = archive["archive_jobs"][0]["job_id"]
     progress = await jobs.wait_for_progress(
         job_id,
+        conversation_id=conversation_id, cwd=workspace_cwd, scope=scope,
         since_seq=max(0, int(since_seq)),
         wait_sec=0,
+        cursor_job_id=cursor_job_id,
         limit=max(1, min(200, int(limit))),
     )
-    cfg = store.load_config()
-    board = store.load_board(cfg)
-    runs = store.load_runs(limit=15)
+    if not progress["found"]:
+        retained = next((r for r in archive["archive_jobs"] if r["job_id"] == job_id), None)
+        if retained:
+            progress.update(_summary_only(retained), found=True, status=retained["status"], next_cursor=0)
+    meta = progress.get("meta") or {}
+    board = _view_board(meta, conversation_id, workspace_cwd, scope)
     return types.CallToolResult(
         content=[types.TextContent(type="text", text="ok")],
         structured_content={
             "progress": progress,
             "board": board,
-            "runs": runs,
+            **archive,
+            "sessions": store.load_sessions()["sessions"],
         },
     )
 
@@ -784,12 +904,25 @@ async def app_get_job_feed(job_id: str = "", since_seq: int = 0, limit: int = 80
     description="App-only tool cancelling the active Codex job from the side pane.",
     meta=APP_ONLY_META,
 )
-async def app_cancel_job(job_id: str = "") -> types.CallToolResult:
-    res = await jobs.cancel_job(job_id)
-    state = await _build_full_state(force_refresh_quota=False)
+async def app_cancel_job(job_id: str = "",
+    conversation_id: str = "", workspace_cwd: str = "", scope: str = "session"
+) -> types.CallToolResult:
+    res = await jobs.cancel_job(job_id, conversation_id=conversation_id, cwd=workspace_cwd, scope=scope)
+    state = await _build_full_state(conversation_id=conversation_id, workspace_cwd=workspace_cwd, scope=scope)
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=res.get("message") or res.get("error") or "done")],
         structured_content={"cancel": res, **state},
+    )
+
+
+@mcp.tool(name="app_snooze_timeout", title="继续等待 Codex", meta=APP_ONLY_META)
+async def app_snooze_timeout(job_id: str = "", extra_sec: int = 600,
+    conversation_id: str = "", workspace_cwd: str = "", scope: str = "session"
+) -> types.CallToolResult:
+    res = await jobs.snooze_job(job_id, extra_sec, conversation_id=conversation_id, cwd=workspace_cwd, scope=scope)
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=res.get("error") or "ok")],
+        structured_content=res, is_error=not res["ok"],
     )
 
 
@@ -802,9 +935,10 @@ async def app_cancel_job(job_id: str = "") -> types.CallToolResult:
 async def app_save_config(
     patch: dict[str, Any],
     apply_preset_stages: bool = False,
+    conversation_id: str = "", workspace_cwd: str = "", scope: str = "session",
 ) -> types.CallToolResult:
     store.save_config(patch, apply_preset_stages=apply_preset_stages)
-    state = await _build_full_state(force_refresh_quota=False)
+    state = await _build_full_state(conversation_id=conversation_id, workspace_cwd=workspace_cwd, scope=scope)
     return types.CallToolResult(
         content=[types.TextContent(type="text", text="saved")],
         structured_content=state,
@@ -831,9 +965,11 @@ async def app_refresh_quota() -> types.CallToolResult:
     description="App-only tool resetting the current task stage board.",
     meta=APP_ONLY_META,
 )
-async def app_reset_board(task_title: str = "") -> types.CallToolResult:
-    store.reset_board(task_title=task_title)
-    state = await _build_full_state(force_refresh_quota=False)
+async def app_reset_board(task_title: str = "",
+    conversation_id: str = "", workspace_cwd: str = "", scope: str = "session"
+) -> types.CallToolResult:
+    store.reset_board(task_title=task_title, cwd=workspace_cwd, conversation_id=conversation_id)
+    state = await _build_full_state(conversation_id=conversation_id, workspace_cwd=workspace_cwd, scope=scope)
     return types.CallToolResult(
         content=[types.TextContent(type="text", text="reset")],
         structured_content=state,

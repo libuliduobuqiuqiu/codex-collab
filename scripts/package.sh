@@ -7,7 +7,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 VERSION="$(python3 -c "import json; print(json.load(open('${REPO_ROOT}/plugin.json'))['version'])")"
 OUT_DIR="${REPO_ROOT}/dist"
 PKG_NAME="codex-collab-v${VERSION}"
-STAGE_DIR="$(mktemp -d)"
+mkdir -p "${OUT_DIR}"
+STAGE_DIR="$(mktemp -d "${OUT_DIR}/.stage.XXXXXXXX")"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 
 if [ -d "${REPO_ROOT}/ui/node_modules" ] && command -v node >/dev/null 2>&1; then
@@ -22,6 +23,11 @@ mkdir -p "${OUT_DIR}" "${STAGE_DIR}/${PKG_NAME}"
 
 tar -C "${REPO_ROOT}" \
   --exclude='.git' \
+  --exclude='.collab' \
+  --exclude='.pytest_cache' \
+  --exclude='.aws' \
+  --exclude='.codex' \
+  --exclude='.agents' \
   --exclude='.venv' \
   --exclude='ui/node_modules' \
   --exclude='./dist' \

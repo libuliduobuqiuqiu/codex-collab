@@ -15,13 +15,15 @@ description: Orchestrate multi-model collaborative development between Antigravi
 - **当模式为协作模式（`standard` / `review_only` / `codex_heavy` / `custom`）**：严格按 5 个阶段（`analyze` → `plan` → `implement` → `test` → `review`）各自指定的执行者推进，跳过标为 `skip` 的阶段。
 - **简单纯问答 / 闲聊**：无需走完整的 5 阶段流程，也无需无故启动 Codex。
 
+从策略逐字传递 `conversation_id` 给 `open_console`、`get_collab_status`、`update_stage_status`、`codex_execute`、`codex_review`、进度和取消工具。前两者及进度和取消工具用 `workspace_cwd` 传入策略的 `cwd`，阶段更新和执行工具用 `cwd`。默认按会话查询，用户明确指定时才扩大范围。Codex 的 `session_id` 仅用于恢复执行。
+
 ## 2. 标准交接流程（Handoff Contract）
 
 对于需要修改代码的开发任务，按以下闭环执行：
 
 1. **初始化看板**
-   - 调用 `update_stage_status(stage="analyze", status="running", executor=..., task_title=..., cwd=..., reset_first=True)`。
-   - 如用户尚未打开侧边栏，可在关键阶段调用 `open_console()` 让侧边栏实时展示当前进度。
+   - 调用 `update_stage_status(conversation_id=..., stage="analyze", status="running", executor=..., task_title=..., cwd=..., reset_first=True)`。
+   - 如用户尚未打开侧边栏，可在关键阶段调用 `open_console(conversation_id=..., workspace_cwd=...)` 让侧边栏实时展示当前进度。
 
 2. **阶段 1 & 2：需求理解（`analyze`）与方案拆分（`plan`）**
    - 摸清目标代码库上下文，并将结构化方案写入配置的 `spec_path`（默认 `.collab/spec.md`），内容至少包含：
@@ -33,7 +35,7 @@ description: Orchestrate multi-model collaborative development between Antigravi
    - **尊重暂停确认闸门**：如果路由中 `plan` 的 `pause_after=true`，先将 `plan` 标记为 `waiting_approval`，把方案要点与文件链接发给用户，**等待用户确认后再下发给 Codex**！
 
 3. **阶段 3：编码实现（`implement`）与实时进度转播**
-   - 若执行者为 `codex`：调用 `codex_execute(prompt=..., cwd=..., stage="implement", spec_path=..., report_path=..., wait_sec=45)`。
+   - 若执行者为 `codex`：调用 `codex_execute(conversation_id=..., prompt=..., cwd=..., stage="implement", spec_path=..., report_path=..., wait_sec=45)`。
      - 不要把整份代码粘贴到 `prompt` 里，直接让 Codex 阅读 `spec_path` 并在工作区内实现与自测，同时产出 `report_path`（默认 `.collab/exec_report.md`）。
      - **后台异步与防超时机制**：`codex_execute` 会在后台独立子进程中运行并逐行解析 `codex exec --json` 的实时事件（写入 `events.jsonl`），彻底避免 MCP 3 分钟超时与管道阻塞。
      - **AGY 会话框自动播报规范（去噪极简）**：
@@ -42,6 +44,7 @@ description: Orchestrate multi-model collaborative development between Antigravi
          - `**[Codex 改写]**`：修改/新增的相对文件路径
          - `**[Codex 执行]**`：去壳后的单行核心命令与 ✅/❌ 状态（不贴原始 `/usr/bin/zsh -lc` 和长日志）
        - 播报完毕后，立即调用 `codex_job_progress(job_id=..., since_seq=next_cursor, wait_sec=45)` 拉取下一批增量事件（不要用 shell `ps`/`sleep` 轮询），循环直至 `status` 离开 `running`。
+       - 进程存活且无告警时，即使静默也继续轮询。出现 `timeout_warning` 时暂停自动轮询，汇报总耗时、静默时长、当前活动和进程状态，请用户选择继续等待（侧栏可延长 10 分钟）或停止。禁止因告警自动取消。
        - 若用户要求中止后台任务，调用 `codex_job_cancel(job_id=...)`。
    - 若执行者为 `agy`：由 AGY 直接实现并更新看板状态。
 
@@ -54,7 +57,7 @@ description: Orchestrate multi-model collaborative development between Antigravi
        - 若超过 `max_retries` 且 `fallback_to_agy=true`，由 AGY 直接接管修复并如实向用户汇报。
 
 5. **阶段 5：交叉代码审查（`review`）**
-   - 若配置为 `codex`，调用 `codex_review(cwd=..., focus=...)` 在只读沙箱中执行独立 Review，并汇总高/中/低风险建议。
+   - 若配置为 `codex`，调用 `codex_review(conversation_id=..., cwd=..., focus=...)` 在只读沙箱中执行独立 Review，并汇总高/中/低风险建议。
 
 ## 3. 实时额度与透明汇报
 

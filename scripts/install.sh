@@ -8,18 +8,20 @@ TARGET_BASE="${AGY_PLUGINS_DIR:-${HOME}/.gemini/config/plugins}"
 TARGET_DIR="${TARGET_BASE}/codex-collab"
 LINK_MODE=0
 BUILD_UI=0
+REINSTALL_VENV=0
 
 usage() {
   cat <<EOF
 用法: ./scripts/install.sh [选项]
 
-将 codex-collab 插件安装到 Antigravity 插件目录（默认: ~/.gemini/config/plugins/codex-collab）。
+将 codex-collab 插件安装或更新到 Antigravity 插件目录（默认: ~/.gemini/config/plugins/codex-collab）。
 
 选项:
-  --link           使用软链接指向当前仓库（推荐用于本机二次开发与 Git 迭代）
-  --build-ui       安装前强制重新构建 ui/dist/app.html（需要 Node.js）
-  --target <dir>   指定自定义安装目标目录
-  -h, --help       显示帮助
+  --link            使用软链接指向当前仓库（仅用于本机二次开发实时生效）
+  --build-ui        安装前强制重新构建 ui/dist/app.html（需要 Node.js）
+  --reinstall-venv  强制重新执行 pip 安装/升级依赖
+  --target <dir>    指定自定义安装目标目录
+  -h, --help        显示帮助
 EOF
 }
 
@@ -27,6 +29,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --link) LINK_MODE=1; shift ;;
     --build-ui) BUILD_UI=1; shift ;;
+    --reinstall-venv) REINSTALL_VENV=1; shift ;;
     --target) TARGET_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知参数: $1" >&2; usage; exit 1 ;;
@@ -58,8 +61,12 @@ ensure_venv() {
     echo "[codex-collab] 创建 Python 虚拟环境 ${root}/.venv ..."
     python3 -m venv "${root}/.venv"
   fi
-  echo "[codex-collab] 安装/校对 Python 依赖..."
-  "${root}/.venv/bin/pip" install --quiet -r "${root}/requirements.txt"
+  if [ "$REINSTALL_VENV" -eq 0 ] && "${root}/.venv/bin/python" -c "import mcp" >/dev/null 2>&1; then
+    echo "[codex-collab] 检测到已有可用的 Python 依赖环境，跳过 pip 下载（如需重装请加 --reinstall-venv）"
+    return 0
+  fi
+  echo "[codex-collab] 安装 Python 依赖（若网络较慢可设置 PIP_INDEX_URL 使用国内镜像）..."
+  "${root}/.venv/bin/pip" install --disable-pip-version-check --timeout 30 -r "${root}/requirements.txt"
 }
 
 mkdir -p "$(dirname "${TARGET_DIR}")"
@@ -86,6 +93,11 @@ else
   mkdir -p "${TARGET_DIR}"
   tar -C "${REPO_ROOT}" \
     --exclude='.git' \
+    --exclude='.collab' \
+    --exclude='.pytest_cache' \
+    --exclude='.aws' \
+    --exclude='.codex' \
+    --exclude='.agents' \
     --exclude='.venv' \
     --exclude='ui/node_modules' \
     --exclude='./dist' \

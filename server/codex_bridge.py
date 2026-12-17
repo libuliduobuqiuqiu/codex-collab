@@ -12,13 +12,17 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
 import uuid
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterator
+
+from server.config_store import ConfigStore, matches_scope
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -245,7 +249,7 @@ def _probe_live_rate_limits(codex_bin: str, timeout_sec: float = 10.0) -> dict[s
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
-                "params": {"clientInfo": {"name": "agy-codex-collab", "version": "0.2.0"}},
+                "params": {"clientInfo": {"name": "agy-codex-collab", "version": "0.4.1"}},
             },
             {"jsonrpc": "2.0", "method": "initialized", "params": {}},
             {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}},
@@ -587,6 +591,14 @@ class CodexJob:
     report_path: str
     timeout_sec: int
     job_dir: Path
+    conversation_id: str = ""
+    idle_timeout_sec: int = 600
+    on_timeout: str = "warn"
+    last_activity_at: float = field(default_factory=time.monotonic)
+    timeout_warning: dict[str, Any] | None = None
+    timed_out_reason: str = ""
+    snooze_until: float = 0.0
+    final_idle_sec: float | None = None
     started_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     finished_at: float | None = None
@@ -639,6 +651,15 @@ class CodexJob:
             "stage": self.stage,
             "mode": self.mode,
             "cwd": self.cwd,
+            "conversation_id": self.conversation_id,
+            "idle_timeout_sec": self.idle_timeout_sec,
+            "timeout_sec": self.timeout_sec,
+            "on_timeout": self.on_timeout,
+            "idle_sec": self.final_idle_sec if self.final_idle_sec is not None else round(time.monotonic() - self.last_activity_at, 1),
+            "timeout_warning": self.timeout_warning,
+            "timed_out_reason": self.timed_out_reason,
+            "timed_out": bool(self.timed_out_reason),
+            "proc_alive": self.proc is not None and self.proc.returncode is None,
             "model": self.model,
             "reasoning_effort": self.reasoning_effort,
             "sandbox": self.sandbox,
@@ -702,7 +723,7 @@ class CodexJob:
         if kind in self.counts:
             self.counts[kind] += 1
         self.updated_at = ts
-        if title:
+        if title and not (extra or {}).get("timeout_warning"):
             self.current_detail = f"{ev['tag']} {title}"[:240]
 
         try:
@@ -725,7 +746,6 @@ class CodexJobManager:
         self.jobs_dir = Path(data_dir).expanduser() / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self._jobs: dict[str, CodexJob] = {}
-        self._latest_job_id: str | None = None
 
     def set_data_dir(self, data_dir: str | Path) -> None:
         self.jobs_dir = Path(data_dir).expanduser() / "jobs"
@@ -817,6 +837,9 @@ class CodexJobManager:
         sandbox: str = "",
         use_worktree: bool | None = None,
         timeout_sec: int | None = None,
+        idle_timeout_sec: int | None = None,
+        on_timeout: str | None = None,
+        conversation_id: str = "",
         resume_session_id: str = "",
         mode: str = "exec",
         on_event: Callable[[CodexJob, dict[str, Any]], Awaitable[None] | None] | None = None,
@@ -836,7 +859,9 @@ class CodexJobManager:
         eff_worktree = False if mode == "review" else (
             codex_cfg.get("use_worktree", False) if use_worktree is None else use_worktree
         )
-        eff_timeout = int(timeout_sec or codex_cfg.get("timeout_sec", 900))
+        eff_timeout = codex_cfg.get("timeout_sec", 1800) if timeout_sec is None else timeout_sec
+        eff_idle = codex_cfg.get("idle_timeout_sec", 600) if idle_timeout_sec is None else idle_timeout_sec
+        action = codex_cfg.get("on_timeout", "warn") if on_timeout is None else on_timeout
         git_before = await asyncio.to_thread(_git_summary, work_dir)
 
         job_id = f"cx_{dt.datetime.now().strftime('%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -872,12 +897,14 @@ class CodexJobManager:
             use_worktree=eff_worktree,
             spec_path=spec_path,
             report_path=report_path,
-            timeout_sec=eff_timeout,
+            timeout_sec=max(0, int(eff_timeout)),
+            idle_timeout_sec=max(0, int(eff_idle)),
+            on_timeout="terminate" if action == "terminate" else "warn",
+            conversation_id=conversation_id,
             job_dir=job_dir,
             last_msg_file=last_msg_file,
         )
         self._jobs[job_id] = job
-        self._latest_job_id = job_id
         job.persist_meta(force=True)
         self._prune_old_job_dirs()
 
@@ -909,6 +936,7 @@ class CodexJobManager:
         ev: dict[str, Any],
         on_event: Any,
     ) -> None:
+        job.last_activity_at = time.monotonic()
         ev_type = str(ev.get("type") or "")
         if ev.get("thread_id") and not job.session_id:
             job.session_id = str(ev["thread_id"])
@@ -1083,6 +1111,54 @@ class CodexJobManager:
         if emitted:
             await self._dispatch_callback(on_event, job, emitted)
 
+    async def _watchdog_loop(self, job: CodexJob, started_mono: float,
+                             streams: tuple[asyncio.Task[Any], ...]) -> None:
+        proc = job.proc
+        assert proc is not None
+        warned: set[str] = set()
+        while proc.returncode is None and job.status == "running":
+            await asyncio.sleep(1)
+            if proc.returncode is not None or job.status != "running":
+                return
+            now = time.monotonic()
+            if now < job.snooze_until:
+                continue
+            elapsed, idle = now - started_mono, now - job.last_activity_at
+            if job.idle_timeout_sec and idle >= job.idle_timeout_sec:
+                reason, message = "idle", "无活动时间达到阈值"
+            elif job.timeout_sec and elapsed >= job.timeout_sec:
+                reason, message = "total", "任务总时长达到上限"
+            else:
+                continue
+            if job.on_timeout == "terminate":
+                job.timed_out_reason = reason
+                await self._terminate_proc(proc)
+                for stream in streams:
+                    stream.cancel()
+                return
+            if job.timeout_warning is None:
+                warned.clear()
+            if reason in warned:
+                continue
+            warned.add(reason)
+            job.timeout_warning = dict(reason=reason, message=message, triggered_at=time.time(),
+                                       elapsed_sec=round(elapsed, 1), idle_sec=round(idle, 1))
+            await job.append_event(kind="status", title=message + "，任务仍在运行",
+                                   extra={"timeout_warning": True, **job.timeout_warning})
+            job.persist_meta(force=True)
+
+    async def snooze_job(self, job_id: str = "", extra_sec: int = 600, *,
+                         conversation_id: str = "", cwd: str = "", scope: str = "session") -> dict[str, Any]:
+        resolved = self.resolve_job_id(job_id, conversation_id=conversation_id, cwd=cwd, scope=scope)
+        job = self._jobs.get(resolved or "")
+        if not job or job.status != "running" or job.timed_out_reason:
+            return {"ok": False, "error": "没有可延长的运行中任务"}
+        job.timeout_warning = None
+        job.last_activity_at = time.monotonic()
+        job.snooze_until = job.last_activity_at + max(0, extra_sec)
+        job.persist_meta(force=True)
+        return {"ok": True, "job_id": job.job_id, "meta": job.snapshot_meta()}
+
     async def _run_job_loop(
         self,
         *,
@@ -1094,7 +1170,7 @@ class CodexJobManager:
         on_complete: Any,
     ) -> None:
         started_mono = time.monotonic()
-        timed_out = False
+        job.last_activity_at = started_mono
         cancelled = False
 
         try:
@@ -1131,6 +1207,7 @@ class CodexJobManager:
                     raw = await proc.stdout.readline()
                     if not raw:
                         break
+                    job.last_activity_at = time.monotonic()
                     line = raw.decode("utf-8", errors="replace").strip()
                     if not line:
                         continue
@@ -1147,6 +1224,7 @@ class CodexJobManager:
                     raw = await proc.stderr.readline()
                     if not raw:
                         break
+                    job.last_activity_at = time.monotonic()
                     line = ANSI_RE.sub("", raw.decode("utf-8", errors="replace")).rstrip()
                     if line:
                         job.stderr_lines.append(line)
@@ -1157,24 +1235,28 @@ class CodexJobManager:
             out_reader = asyncio.create_task(_drain_stdout())
             err_reader = asyncio.create_task(_drain_stderr())
 
+            streams = (writer, out_reader, err_reader)
+            watchdog = asyncio.create_task(self._watchdog_loop(job, started_mono, streams))
             try:
-                await asyncio.wait_for(
-                    asyncio.gather(writer, out_reader, err_reader, proc.wait()),
-                    timeout=job.timeout_sec,
-                )
-            except asyncio.TimeoutError:
-                timed_out = True
-                await self._terminate_proc(proc)
-                for t in (writer, out_reader, err_reader):
-                    t.cancel()
-                await asyncio.gather(writer, out_reader, err_reader, return_exceptions=True)
+                if job.status == "cancelled":
+                    await self._terminate_proc(proc)
+                await asyncio.gather(*streams, proc.wait())
             except asyncio.CancelledError:
-                cancelled = True
+                cancelled = not job.timed_out_reason
                 await self._terminate_proc(proc)
-                for t in (writer, out_reader, err_reader):
-                    t.cancel()
-                await asyncio.gather(writer, out_reader, err_reader, return_exceptions=True)
+            except Exception:
+                await self._terminate_proc(proc)
+                raise
+            finally:
+                if not job.timed_out_reason:
+                    watchdog.cancel()
+                for task in streams:
+                    task.cancel()
+                await asyncio.gather(watchdog, *streams, return_exceptions=True)
 
+            timed_out = bool(job.timed_out_reason)
+            job.final_idle_sec = round(time.monotonic() - job.last_activity_at, 1)
+            job.timeout_warning = None
             duration_sec = round(time.monotonic() - started_mono, 2)
             last_message = ""
             try:
@@ -1197,7 +1279,7 @@ class CodexJobManager:
                 job.current_activity = "timed_out"
                 exit_code = -1
                 ok = False
-                err_msg = f"Codex 执行超过 {job.timeout_sec}s 超时中止"
+                err_msg = f"Codex 超时中止 ({job.timed_out_reason})"
             else:
                 exit_code = int(proc.returncode or 0)
                 ok = exit_code == 0
@@ -1211,6 +1293,7 @@ class CodexJobManager:
                 "job_id": job.job_id,
                 "status": job.status,
                 "timed_out": timed_out,
+                "timed_out_reason": job.timed_out_reason,
                 "cancelled": job.status == "cancelled",
                 "exit_code": exit_code,
                 "duration_sec": duration_sec,
@@ -1281,7 +1364,7 @@ class CodexJobManager:
             except Exception:
                 pass
         try:
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
             return
         except Exception:
             pass
@@ -1297,28 +1380,74 @@ class CodexJobManager:
         except Exception:
             pass
 
-    def resolve_job_id(self, job_id: str = "") -> str | None:
-        if job_id and (job_id in self._jobs or (self.jobs_dir / job_id / "meta.json").exists()):
-            return job_id
-        # Prefer currently running job in memory
-        for jid, job in reversed(list(self._jobs.items())):
-            if job.status == "running":
-                return jid
-        if self._latest_job_id and (
-            self._latest_job_id in self._jobs or (self.jobs_dir / self._latest_job_id / "meta.json").exists()
-        ):
-            return self._latest_job_id
-        try:
-            dirs = sorted(
-                [p for p in self.jobs_dir.iterdir() if p.is_dir() and (p / "meta.json").exists()],
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            if dirs:
-                return dirs[0].name
-        except Exception:
-            pass
-        return None
+    def _job_records(self) -> Iterator[dict[str, Any]]:
+        """Prefer the owning process's state over its throttled disk snapshot."""
+        for job in self._jobs.values():
+            yield vars(job)
+        for path in self.jobs_dir.glob("*/meta.json"):
+            jid = path.parent.name
+            if jid in self._jobs or not re.fullmatch(r"[A-Za-z0-9_-]+", jid):
+                continue
+            try:
+                meta = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(meta, dict):
+                    meta["job_id"] = jid
+                    meta["started_at"] = float(meta.get("started_at") or meta.get("updated_at") or path.stat().st_mtime)
+                    yield meta
+            except (OSError, ValueError, TypeError):
+                continue
+
+    def list_scope_jobs(self, conversation_id: str = "", cwd: str = "", scope: str = "session",
+                        limit: int = 30) -> list[dict[str, Any]]:
+        """Merge live jobs with completed runs, including those whose logs were pruned."""
+        seen: set[str] = set()
+        archive = []
+        history = ConfigStore(self.jobs_dir.parent).load_runs(limit=sys.maxsize)
+        for record in chain(self._job_records(), history):
+            jid = record.get("job_id")
+            if not isinstance(jid, str) or not jid or jid in seen:
+                continue
+            seen.add(jid)
+            if not matches_scope(record, conversation_id, cwd, scope):
+                continue
+            result = record.get("result") if isinstance(record.get("result"), dict) else {}
+            status = record.get("status") or ("completed" if record.get("ok") else "failed")
+            duration = result.get("duration_sec", record.get("duration_sec"))
+            try:
+                started = float(record.get("started_at") or record.get("timestamp") or 0)
+            except (TypeError, ValueError):
+                continue
+            if status == "running" and started:
+                duration = round(max(0, time.time() - started), 1)
+            archive.append({
+                "job_id": jid, "stage": record.get("stage", ""), "status": status,
+                "ok": result.get("ok", record.get("ok", status == "completed")),
+                "model": result.get("model") or record.get("model") or "",
+                "duration_sec": duration if duration is not None else record.get("elapsed_sec", 0),
+                "timestamp": started,
+                "summary": (result.get("last_message") or result.get("error") or record.get("summary")
+                            or record.get("current_detail") or "")[:300],
+                "conversation_id": record.get("conversation_id") or "", "cwd": record.get("cwd") or "",
+            })
+        archive.sort(key=lambda r: (r["status"] == "running", r["timestamp"], r["job_id"]), reverse=True)
+        return archive[:max(0, limit)]
+
+    def get_latest_running_job_id(self, conversation_id: str = "", cwd: str = "", scope: str = "session") -> str:
+        latest = self.list_scope_jobs(conversation_id, cwd, scope, limit=1)
+        return latest[0]["job_id"] if latest and latest[0]["status"] == "running" else ""
+
+    def resolve_job_id(self, job_id: str = "", *, conversation_id: str = "",
+                       cwd: str = "", scope: str = "session") -> str | None:
+        if job_id:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id):
+                return None
+            return job_id if job_id in self._jobs or (self.jobs_dir / job_id / "meta.json").is_file() else None
+
+        candidates = (
+            (r.get("status") == "running", r["started_at"], r["job_id"])
+            for r in self._job_records() if matches_scope(r, conversation_id, cwd, scope)
+        )
+        return max(candidates, default=(False, 0, None))[2]
 
     def _read_disk_job(self, job_id: str, since_seq: int = 0, limit: int = 60) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         jdir = self.jobs_dir / job_id
@@ -1358,8 +1487,12 @@ class CodexJobManager:
         wait_sec: float = 0.0,
         limit: int = 50,
         wait_for_finish_only: bool = False,
+        cursor_job_id: str = "",
+        conversation_id: str = "",
+        cwd: str = "",
+        scope: str = "session",
     ) -> dict[str, Any]:
-        resolved = self.resolve_job_id(job_id)
+        resolved = self.resolve_job_id(job_id, conversation_id=conversation_id, cwd=cwd, scope=scope)
         if not resolved:
             return {
                 "found": False,
@@ -1370,6 +1503,8 @@ class CodexJobManager:
                 "meta": None,
             }
 
+        if cursor_job_id and cursor_job_id != resolved:
+            since_seq = 0
         job = self._jobs.get(resolved)
         if job is None:
             meta, events = self._read_disk_job(resolved, since_seq=since_seq, limit=limit)
@@ -1387,7 +1522,7 @@ class CodexJobManager:
         if clamped_wait > 0 and job.status == "running":
             deadline = time.monotonic() + clamped_wait
             async with job.condition:
-                while job.status == "running":
+                while job.status == "running" and not job.timeout_warning:
                     has_new = job.last_seq > since_seq
                     if has_new and not wait_for_finish_only:
                         # Small 1.2s coalescing window so rapid events batch cleanly
@@ -1420,23 +1555,20 @@ class CodexJobManager:
             "next_cursor": next_cur,
         }
 
-    async def cancel_job(self, job_id: str = "") -> dict[str, Any]:
-        resolved = self.resolve_job_id(job_id)
+    async def cancel_job(self, job_id: str = "", *, conversation_id: str = "",
+                         cwd: str = "", scope: str = "session") -> dict[str, Any]:
+        resolved = self.resolve_job_id(job_id, conversation_id=conversation_id, cwd=cwd, scope=scope)
         if not resolved or resolved not in self._jobs:
             return {"ok": False, "error": "当前没有可中止的运行中 Codex 任务。"}
         job = self._jobs[resolved]
         if job.status != "running":
             return {"ok": True, "job_id": job.job_id, "status": job.status, "message": f"任务已处于 `{job.status}` 状态。"}
         job.status = "cancelled"
+        job.timeout_warning = None
         job.current_activity = "cancelled"
         if job.proc:
             await self._terminate_proc(job.proc)
-        if job.task and not job.task.done():
-            job.task.cancel()
-            try:
-                await asyncio.wait_for(asyncio.gather(job.task, return_exceptions=True), timeout=3.0)
-            except Exception:
-                pass
+        # Let the job loop drain pipes and persist the cancellation and run record.
         return {
             "ok": True,
             "job_id": job.job_id,
@@ -1445,8 +1577,9 @@ class CodexJobManager:
             "message": f"已中止 Codex 任务 `{job.job_id}`。",
         }
 
-    def get_latest_summary(self, limit_events: int = 40) -> dict[str, Any] | None:
-        resolved = self.resolve_job_id("")
+    def get_latest_summary(self, limit_events: int = 40, *, conversation_id: str = "",
+                           cwd: str = "", scope: str = "session", job_id: str = "") -> dict[str, Any] | None:
+        resolved = self.resolve_job_id(job_id, conversation_id=conversation_id, cwd=cwd, scope=scope)
         if not resolved:
             return None
         job = self._jobs.get(resolved)

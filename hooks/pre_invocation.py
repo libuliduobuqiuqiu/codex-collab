@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast PreInvocation hook injecting active Codex Collab routing on turn start."""
+"""Register sessions and inject Codex Collab routing on turn start."""
 
 from __future__ import annotations
 
@@ -9,49 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-STAGE_LABELS = [
-    ("analyze", "需求理解"),
-    ("plan", "方案拆分"),
-    ("implement", "编码实现"),
-    ("test", "独立测试"),
-    ("review", "交叉审查"),
-]
-
-MODE_NAMES = {
-    "solo": "AGY 独立完成",
-    "standard": "标准三段协作",
-    "review_only": "AGY 主导 + Codex 审查",
-    "codex_heavy": "Codex 深度执行 + AGY 验收",
-    "custom": "自定义编排",
-}
-
-DEFAULT_STAGES = {
-    "analyze": {"executor": "agy", "pause_after": False},
-    "plan": {"executor": "agy", "pause_after": True},
-    "implement": {"executor": "codex", "pause_after": False},
-    "test": {"executor": "agy", "pause_after": False},
-    "review": {"executor": "skip", "pause_after": False},
-}
-
-
-def _read_json(path: Path) -> dict[str, Any] | None:
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
-
-
-def _merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
-    out = dict(base)
-    for k, v in patch.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = _merge(out[k], v)
-        else:
-            out[k] = v
-    return out
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from server.config_store import PRESETS, STAGES, ConfigStore, normalize_cwd  # noqa: E402
 
 
 def main() -> None:
@@ -62,7 +21,8 @@ def main() -> None:
         return
 
     # Only inject once at the start of a user turn (debounce follow-up tool calls).
-    if int(payload.get("invocationNum", 0)) != 0:
+    session_start = payload.get("hookEventName") == "SessionStart"
+    if not session_start and int(payload.get("invocationNum", 0)) != 0:
         print("{}")
         return
 
@@ -72,42 +32,24 @@ def main() -> None:
         or str(Path.home() / ".gemini/config/plugin-data/codex-collab")
     ).expanduser()
 
-    cfg: dict[str, Any] = {
-        "mode": "standard",
-        "stages": DEFAULT_STAGES,
-        "codex": {
-            "model": "",
-            "reasoning_effort": "",
-            "sandbox": "workspace-write",
-            "use_worktree": False,
-            "max_retries": 2,
-            "fallback_to_agy": True,
-        },
-        "handoff": {
-            "spec_path": ".collab/spec.md",
-            "report_path": ".collab/exec_report.md",
-        },
-        "ui": {"show_turn_banner": True},
-    }
-
-    saved = _read_json(data_dir / "config.json")
-    if saved:
-        cfg = _merge(cfg, saved)
-
-    cwd = payload.get("cwd") or ""
-    if cwd:
-        ws_saved = _read_json(Path(cwd) / ".agents" / "codex-collab.json")
-        if ws_saved:
-            cfg = _merge(cfg, ws_saved)
+    store = ConfigStore(data_dir)
+    cwd = normalize_cwd(payload.get("cwd") or (payload.get("workspacePaths") or [""])[0])
+    conversation_id = str(payload.get("conversationId") or "")
+    store.register_session(conversation_id, cwd)
+    if session_start:
+        print("{}")
+        return
+    cfg = store.load_config(cwd)
 
     mode = str(cfg.get("mode") or "standard")
-    mode_name = MODE_NAMES.get(mode, mode)
-    stages = cfg.get("stages") or DEFAULT_STAGES
+    mode_name = PRESETS[mode]["name"]
+    stages = cfg["stages"]
 
     chain_parts = []
     codex_stages = []
     pause_stages = []
-    for sid, label in STAGE_LABELS:
+    for stage in STAGES:
+        sid, label = stage["id"], stage["label"]
         sc = stages.get(sid) or {"executor": "agy", "pause_after": False}
         ex = sc.get("executor", "agy")
         if ex == "skip":
@@ -141,11 +83,16 @@ def main() -> None:
             "For multi-step coding tasks, follow the `codex-collab` skill, respect pause gates, and keep the side pane board updated."
         )
 
+    sys_msg += (
+        f" | conversation_id={conversation_id} | cwd={cwd}"
+        f" | idle_timeout_sec={codex_cfg['idle_timeout_sec']} | timeout_sec={codex_cfg['timeout_sec']}"
+        f" | on_timeout={codex_cfg['on_timeout']} (0 = unlimited). Pass conversation_id to all scoped tools."
+    )
     step_body: dict[str, Any] = {"systemMessage": sys_msg}
 
     if (cfg.get("ui") or {}).get("show_turn_banner", True):
         quota_suffix = ""
-        qcache = _read_json(data_dir / "quota_cache.json")
+        qcache = store.load_quota_cache()
         if qcache and qcache.get("ok"):
             pb = qcache.get("primary_bucket") or {}
             p5 = (pb.get("primary") or {}).get("remaining_percent")

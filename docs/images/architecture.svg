@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="484" viewBox="0 0 1080 484" role="img" aria-labelledby="title desc">
+  <title id="title">Codex Collab handoff and live feedback</title>
+  <desc id="desc">Antigravity sends an approved plan through the MCP server to Codex CLI. Codex emits events and an execution report for verification. The server updates scoped state and the MCP App.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path fill="#94afcf" d="M0 0 10 5 0 10Z"/></marker>
+    <style>
+      text{font-family:system-ui,sans-serif;fill:#edf4ff;font-size:21px;font-weight:600}
+      .sub{font-size:16px;fill:#b0c3dc;font-weight:400}
+      .tag{font-size:14px;letter-spacing:2px;fill:#8fc4ff}
+      .line{fill:none;stroke:#94afcf;stroke-width:2;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1080" height="484" rx="20" fill="#0c1320"/>
+  <text x="40" y="49" class="tag">CODEX COLLAB   /   LOCAL EXECUTION</text>
+  <g fill="#152236" stroke="#344862" stroke-width="1.5">
+    <rect x="40" y="96" width="244" height="154" rx="14"/>
+    <rect x="399" y="96" width="282" height="154" rx="14" stroke="#609def"/>
+    <rect x="796" y="96" width="244" height="154" rx="14" stroke="#4dc6ab"/>
+    <rect x="40" y="329" width="407" height="115" rx="14"/>
+    <rect x="633" y="329" width="407" height="115" rx="14"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="162" y="139">Antigravity</text>
+    <text x="162" y="177" class="sub">Plan · Approve · Verify</text>
+    <text x="162" y="209" class="sub">Hook + routing policy</text>
+    <text x="540" y="139">MCP server</text>
+    <text x="540" y="177" class="sub">Session + project filters</text>
+    <text x="540" y="209" class="sub">Job manager · Watchdog</text>
+    <text x="918" y="139">Codex CLI</text>
+    <text x="918" y="177" class="sub">Implement · Test · Review</text>
+    <text x="918" y="209" class="sub">Workspace sandbox</text>
+    <text x="341" y="125" class="sub">Spec</text>
+    <text x="341" y="202" class="sub">Report</text>
+    <text x="738" y="125" class="sub">Dispatch</text>
+    <text x="738" y="202" class="sub">Events</text>
+    <text x="244" y="375">MCP App</text>
+    <text x="244" y="410" class="sub">Live feed · Controls · Quota</text>
+    <text x="836" y="375">Plugin data</text>
+    <text x="836" y="410" class="sub">Sessions · Boards · Jobs · Run history</text>
+  </g>
+  <g class="line">
+    <path d="M284 142H394"/><path d="M399 219H289"/>
+    <path d="M681 142H791"/><path d="M796 219H686"/>
+    <path marker-start="url(#arrow)" d="M484 255V289H244V324"/>
+    <path marker-start="url(#arrow)" d="M596 255V289H836V324"/>
+  </g>
+</svg>
